@@ -544,9 +544,9 @@ impl GoveeApiClient {
 struct GetDeviceScenesResponse {
     #[serde(rename = "requestId")]
     pub request_id: String,
-    pub code: u32,
+    pub code: Option<u32>,
     #[serde(rename = "msg")]
-    pub message: String,
+    pub message: Option<String>,
     pub payload: GetDeviceScenesResponsePayload,
 }
 
@@ -1119,6 +1119,45 @@ mod test {
     fn get_device_scenes() {
         let resp: GetDeviceScenesResponse = from_json(&SCENE_LIST).unwrap();
         k9::assert_matches_snapshot!(format!("{resp:#?}"));
+    }
+
+    #[test]
+    fn get_device_scenes_with_null_message_and_no_code() {
+        let response = json!({
+            "requestId": "scene-response",
+            "msg": null,
+            "payload": {
+                "sku": "GeneralGroup",
+                "device": "test-group",
+                "capabilities": [{
+                    "type": "devices.capabilities.dynamic_scene",
+                    "instance": "lightScene",
+                    "parameters": {
+                        "dataType": "ENUM",
+                        "options": [{"name": "Sunset", "value": {"id": 3, "paramId": 0}}]
+                    }
+                }]
+            }
+        });
+        let resp: GetDeviceScenesResponse = from_json(&response.to_string()).unwrap();
+        assert_eq!(resp.code, None);
+        assert_eq!(resp.message, None);
+        assert_eq!(resp.payload.sku, "GeneralGroup");
+        assert_eq!(resp.payload.capabilities.len(), 1);
+        assert_eq!(resp.payload.capabilities[0].instance, "lightScene");
+    }
+
+    #[test]
+    fn get_device_scenes_keeps_required_payload_and_valid_metadata_types() {
+        let mut response: JsonValue = serde_json::from_str(SCENE_LIST).unwrap();
+        response["msg"] = json!(17);
+        assert!(from_json::<GetDeviceScenesResponse, _>(&response.to_string()).is_err());
+        response["msg"] = json!("success");
+        response["code"] = json!("200");
+        assert!(from_json::<GetDeviceScenesResponse, _>(&response.to_string()).is_err());
+        response["code"] = json!(200);
+        response.as_object_mut().unwrap().remove("payload");
+        assert!(from_json::<GetDeviceScenesResponse, _>(&response.to_string()).is_err());
     }
 
     const GET_DEVICE_STATE_EXAMPLE: &str = include_str!("../test-data/get_device_state.json");
