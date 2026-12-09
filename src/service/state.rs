@@ -10,6 +10,7 @@ use crate::undoc_api::GoveeUndocumentedApi;
 use anyhow::Context;
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard, Semaphore};
@@ -24,6 +25,7 @@ pub struct State {
     undoc_client: Mutex<Option<GoveeUndocumentedApi>>,
     iot_client: Mutex<Option<IotClient>>,
     hass_client: Mutex<Option<HassClient>>,
+    hass_ready: AtomicBool,
     hass_discovery_prefix: Mutex<String>,
     temperature_scale: Mutex<TemperatureScale>,
 }
@@ -33,6 +35,14 @@ pub type StateHandle = Arc<State>;
 impl State {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_hass_ready(&self, ready: bool) {
+        self.hass_ready.store(ready, Ordering::Release);
+    }
+
+    pub fn hass_ready(&self) -> bool {
+        self.hass_ready.load(Ordering::Acquire)
     }
 
     pub async fn set_temperature_scale(&self, scale: TemperatureScale) {

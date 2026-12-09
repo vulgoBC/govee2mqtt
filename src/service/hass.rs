@@ -513,6 +513,7 @@ async fn run_mqtt_loop(
         client: &Client,
         state: &StateHandle,
     ) -> anyhow::Result<Arc<MqttRouter<StateHandle>>> {
+        state.set_hass_ready(false);
         let disco_prefix = state.get_hass_disco_prefix().await;
         let mut router: MqttRouter<StateHandle> = MqttRouter::new(client.clone());
 
@@ -578,6 +579,8 @@ async fn run_mqtt_loop(
             .await
             .context("register_with_hass")?;
 
+        state.set_hass_ready(true);
+
         Ok(Arc::new(router))
     }
 
@@ -596,6 +599,7 @@ async fn run_mqtt_loop(
                 });
             }
             Event::Disconnected(reason) => {
+                state.set_hass_ready(false);
                 log::warn!("MQTT disconnected with reason={reason}");
                 need_rebuild = true;
             }
@@ -603,11 +607,13 @@ async fn run_mqtt_loop(
                 log::info!("MQTT connected with status={status}");
                 if need_rebuild {
                     router = rebuild_router(&client, &state).await?;
+                    need_rebuild = false;
                 }
             }
         }
     }
 
+    state.set_hass_ready(false);
     log::info!("subscriber.recv loop terminated");
 
     Ok(())

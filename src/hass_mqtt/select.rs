@@ -107,7 +107,13 @@ pub struct SceneModeSelect {
 
 impl SceneModeSelect {
     pub async fn new(device: &ServiceDevice, state: &StateHandle) -> anyhow::Result<Option<Self>> {
-        let scenes = state.device_list_scenes(device).await?;
+        let scenes = match state.device_list_scenes(device).await {
+            Ok(scenes) => scenes,
+            Err(err) => {
+                log::warn!("Scene selector unavailable for {}: {err:#}", device.sku);
+                return Ok(None);
+            }
+        };
         if scenes.is_empty() {
             return Ok(None);
         }
