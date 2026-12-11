@@ -233,14 +233,14 @@ impl GoveeApiClient {
         let scene_caps = match self.get_device_scenes(device).await {
             Ok(caps) => caps,
             Err(err) => {
-                log::warn!("Standard scenes unavailable for {}: {err:#}", device.sku);
+                log::debug!("Standard scenes unavailable for {}: {err:#}", device.sku);
                 vec![]
             }
         };
         let diy_caps = match self.get_device_diy_scenes(device).await {
             Ok(caps) => caps,
             Err(err) => {
-                log::warn!("DIY scenes unavailable for {}: {err:#}", device.sku);
+                log::debug!("DIY scenes unavailable for {}: {err:#}", device.sku);
                 vec![]
             }
         };
@@ -248,7 +248,7 @@ impl GoveeApiClient {
             match GoveeUndocumentedApi::synthesize_platform_api_scene_list(&device.sku).await {
                 Ok(caps) => caps,
                 Err(err) => {
-                    log::warn!("synthesize_platform_api_scene_list: {err:#}");
+                    log::debug!("synthesize_platform_api_scene_list: {err:#}");
                     vec![]
                 }
             };
