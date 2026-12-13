@@ -354,7 +354,7 @@ impl GoveeUndocumentedApi {
                 key: &key,
                 soft_ttl: ONE_DAY,
                 hard_ttl: ONE_WEEK,
-                negative_ttl: Duration::from_secs(1),
+                negative_ttl: FIFTEEN_MINS,
                 allow_stale: true,
             },
             async {

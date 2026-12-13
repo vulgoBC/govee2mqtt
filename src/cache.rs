@@ -103,8 +103,29 @@ where
     T: Serialize + DeserializeOwned + std::fmt::Debug + Clone,
     Fut: Future<Output = anyhow::Result<CacheComputeResult<T>>>,
 {
-    let topic = CACHE.load().topic(options.topic)?;
-    let (updater, current_value) = topic.get_for_update(options.key).await?;
+    let cache = CACHE.load_full();
+    cache_get_from(&cache, options, future).await
+}
+
+fn report_cache_error<E: std::fmt::Display>(error: E) -> E {
+    log::warn!("Cache operation failed: {error}");
+    error
+}
+
+async fn cache_get_from<T, Fut>(
+    cache: &Cache,
+    options: CacheGetOptions<'_>,
+    future: Fut,
+) -> anyhow::Result<T>
+where
+    T: Serialize + DeserializeOwned + std::fmt::Debug + Clone,
+    Fut: Future<Output = anyhow::Result<CacheComputeResult<T>>>,
+{
+    let topic = cache.topic(options.topic).map_err(report_cache_error)?;
+    let (updater, current_value) = topic
+        .get_for_update(options.key)
+        .await
+        .map_err(report_cache_error)?;
     let now = Utc::now();
 
     let mut cache_entry: Option<CacheEntry<T>> = None;
@@ -121,8 +142,9 @@ where
             }
             Err(err) => {
                 log::warn!(
-                    "Error parsing CacheEntry: {err:#} {:?}",
-                    String::from_utf8_lossy(&current.data)
+                    "Invalid cache entry for {}/{}: {err:#}",
+                    options.topic,
+                    options.key
                 );
             }
         }
@@ -137,8 +159,10 @@ where
                 result: CacheResult::Ok(value.clone()),
             };
 
-            let data = serde_json::to_string_pretty(&entry)?;
-            updater.write(data.as_bytes(), options.hard_ttl)?;
+            let data = serde_json::to_string_pretty(&entry).map_err(report_cache_error)?;
+            updater
+                .write(data.as_bytes(), options.hard_ttl)
+                .map_err(report_cache_error)?;
             Ok(value)
         }
         Ok(CacheComputeResult::Value(value)) => {
@@ -147,34 +171,136 @@ where
                 result: CacheResult::Ok(value.clone()),
             };
 
-            let data = serde_json::to_string_pretty(&entry)?;
-            updater.write(data.as_bytes(), options.hard_ttl)?;
+            let data = serde_json::to_string_pretty(&entry).map_err(report_cache_error)?;
+            updater
+                .write(data.as_bytes(), options.hard_ttl)
+                .map_err(report_cache_error)?;
             Ok(value)
         }
-        Err(err) => match cache_entry.take() {
-            Some(mut entry) if options.allow_stale => {
-                entry.expires = Utc::now() + options.negative_ttl;
+        Err(err) => {
+            log::warn!(
+                "Cache refresh failed for {}/{}: {err:#}",
+                options.topic,
+                options.key
+            );
+            match cache_entry.take() {
+                Some(mut entry) if options.allow_stale => {
+                    entry.expires = Utc::now() + options.negative_ttl;
 
-                log::warn!("{err:#}, will use prior results");
-                if matches!(&entry.result, CacheResult::Err(_)) {
-                    entry.result = CacheResult::Err(format!("{err:#}"));
+                    log::debug!("Using prior results for {}/{}", options.topic, options.key);
+                    if matches!(&entry.result, CacheResult::Err(_)) {
+                        entry.result = CacheResult::Err(format!("{err:#}"));
+                    }
+
+                    let data = serde_json::to_string_pretty(&entry).map_err(report_cache_error)?;
+                    updater
+                        .write(data.as_bytes(), options.hard_ttl)
+                        .map_err(report_cache_error)?;
+
+                    entry.result.into_result()
                 }
+                _ => {
+                    let entry = CacheEntry {
+                        expires: Utc::now() + options.negative_ttl,
+                        result: CacheResult::Err(format!("{err:#}")),
+                    };
 
-                let data = serde_json::to_string_pretty(&entry)?;
-                updater.write(data.as_bytes(), options.hard_ttl)?;
-
-                entry.result.into_result()
+                    let data = serde_json::to_string_pretty(&entry).map_err(report_cache_error)?;
+                    updater
+                        .write(data.as_bytes(), options.hard_ttl)
+                        .map_err(report_cache_error)?;
+                    entry.result.into_result()
+                }
             }
-            _ => {
-                let entry = CacheEntry {
-                    expires: Utc::now() + options.negative_ttl,
-                    result: CacheResult::Err(format!("{err:#}")),
-                };
+        }
+    }
+}
 
-                let data = serde_json::to_string_pretty(&entry)?;
-                updater.write(data.as_bytes(), options.hard_ttl)?;
-                entry.result.into_result()
-            }
-        },
+#[cfg(test)]
+mod test {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn memory_cache() -> Cache {
+        Cache::new(
+            CacheConfig {
+                flush_gc_ratio: 1024,
+                flush_interval: Duration::from_secs(900),
+                max_ttl: None,
+            },
+            sqlite_cache::rusqlite::Connection::open_in_memory().unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn options() -> CacheGetOptions<'static> {
+        CacheGetOptions {
+            topic: "test-scenes",
+            key: "sku",
+            soft_ttl: Duration::from_secs(86_400),
+            hard_ttl: Duration::from_secs(604_800),
+            negative_ttl: Duration::from_secs(900),
+            allow_stale: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_failures_do_not_repeat_the_request() {
+        let cache = memory_cache();
+        let requests = AtomicUsize::new(0);
+        for _ in 0..10 {
+            let result: anyhow::Result<String> = cache_get_from(&cache, options(), async {
+                requests.fetch_add(1, Ordering::SeqCst);
+                anyhow::bail!("scene catalog unavailable")
+            })
+            .await;
+            assert!(result.is_err());
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_preserves_the_prior_catalog_during_backoff() {
+        let cache = memory_cache();
+        let expired = CacheGetOptions {
+            soft_ttl: Duration::ZERO,
+            ..options()
+        };
+        cache_get_from(&cache, expired, async {
+            Ok(CacheComputeResult::Value("prior catalog".to_owned()))
+        })
+        .await
+        .unwrap();
+        let requests = AtomicUsize::new(0);
+        for _ in 0..10 {
+            let value: String = cache_get_from(&cache, options(), async {
+                requests.fetch_add(1, Ordering::SeqCst);
+                anyhow::bail!("scene catalog unavailable")
+            })
+            .await
+            .unwrap();
+            assert_eq!(value, "prior catalog");
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_successful_retry_replaces_an_expired_error() {
+        let cache = memory_cache();
+        let expired = CacheGetOptions {
+            negative_ttl: Duration::ZERO,
+            ..options()
+        };
+        let failure: anyhow::Result<String> = cache_get_from(&cache, expired, async {
+            anyhow::bail!("scene catalog unavailable")
+        })
+        .await;
+        assert!(failure.is_err());
+        let value = cache_get_from(&cache, options(), async {
+            Ok(CacheComputeResult::Value("new catalog".to_owned()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(value, "new catalog");
     }
 }

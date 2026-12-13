@@ -229,8 +229,17 @@ async fn redirect_to_index() -> Response {
     axum::response::Redirect::to("/assets/index.html").into_response()
 }
 
+async fn readiness(State(state): State<StateHandle>) -> StatusCode {
+    if state.hass_ready() {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+}
+
 fn build_router(state: StateHandle) -> Router {
     Router::new()
+        .route("/api/health/ready", get(readiness))
         .route("/api/devices", get(list_devices))
         .route("/api/device/{id}/power/on", get(device_power_on))
         .route("/api/device/{id}/power/off", get(device_power_off))
@@ -262,6 +271,22 @@ fn test_build_router() {
     // This next line will panic if axum decides that
     // the syntax is bad.
     let _ = build_router(StateHandle::default());
+}
+
+#[tokio::test]
+async fn test_readiness_tracks_registration_and_disconnect() {
+    let state = StateHandle::default();
+    assert_eq!(
+        readiness(State(state.clone())).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    state.set_hass_ready(true);
+    assert_eq!(readiness(State(state.clone())).await, StatusCode::NO_CONTENT);
+    state.set_hass_ready(false);
+    assert_eq!(
+        readiness(State(state)).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
 }
 
 pub async fn run_http_server(state: StateHandle, port: u16) -> anyhow::Result<()> {

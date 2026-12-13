@@ -229,13 +229,26 @@ impl GoveeApiClient {
     ) -> anyhow::Result<Vec<DeviceCapability>> {
         let mut result = vec![];
 
-        let scene_caps = self.get_device_scenes(device).await?;
-        let diy_caps = self.get_device_diy_scenes(device).await?;
+        // Optional scene providers must not prevent registration of basic controls.
+        let scene_caps = match self.get_device_scenes(device).await {
+            Ok(caps) => caps,
+            Err(err) => {
+                log::debug!("Standard scenes unavailable for {}: {err:#}", device.sku);
+                vec![]
+            }
+        };
+        let diy_caps = match self.get_device_diy_scenes(device).await {
+            Ok(caps) => caps,
+            Err(err) => {
+                log::debug!("DIY scenes unavailable for {}: {err:#}", device.sku);
+                vec![]
+            }
+        };
         let undoc_caps =
             match GoveeUndocumentedApi::synthesize_platform_api_scene_list(&device.sku).await {
                 Ok(caps) => caps,
                 Err(err) => {
-                    log::warn!("synthesize_platform_api_scene_list: {err:#}");
+                    log::debug!("synthesize_platform_api_scene_list: {err:#}");
                     vec![]
                 }
             };
@@ -541,9 +554,9 @@ impl GoveeApiClient {
 struct GetDeviceScenesResponse {
     #[serde(rename = "requestId")]
     pub request_id: String,
-    pub code: u32,
+    pub code: Option<u32>,
     #[serde(rename = "msg")]
-    pub message: String,
+    pub message: Option<String>,
     pub payload: GetDeviceScenesResponsePayload,
 }
 
@@ -982,7 +995,7 @@ pub fn from_json<T: serde::de::DeserializeOwned, S: AsRef<[u8]>>(text: S) -> any
 #[derive(Deserialize, Debug)]
 struct EmbeddedRequestStatus {
     #[serde(alias = "msg")]
-    message: String,
+    message: Option<String>,
     #[serde(alias = "code")]
     status: u16,
 }
@@ -1010,7 +1023,14 @@ pub async fn json_body<T: serde::de::DeserializeOwned>(
         .await
         .with_context(|| format!("read {url} response body"))?;
 
-    if let Ok(status) = from_json::<EmbeddedRequestStatus, _>(&data) {
+    decode_json_body(&url, &data)
+}
+
+fn decode_json_body<T: serde::de::DeserializeOwned>(
+    url: &reqwest::Url,
+    data: &[u8],
+) -> anyhow::Result<T> {
+    if let Ok(status) = from_json::<EmbeddedRequestStatus, _>(data) {
         if status.status != reqwest::StatusCode::OK.as_u16() {
             if let Ok(code) = reqwest::StatusCode::from_u16(status.status) {
                 return Err(HttpRequestFailed {
@@ -1018,7 +1038,7 @@ pub async fn json_body<T: serde::de::DeserializeOwned>(
                     content: format!(
                         "Request to {url} failed with code {code} {message}. Full response: {}",
                         String::from_utf8_lossy(&data),
-                        message = status.message
+                        message = status.message.as_deref().unwrap_or("")
                     ),
                 })
                 .with_context(|| format!("parsing {url} response"));
@@ -1028,7 +1048,7 @@ pub async fn json_body<T: serde::de::DeserializeOwned>(
                 "Request to {url} failed with status={status} {message}. Full response was: {}",
                 String::from_utf8_lossy(&data),
                 status = status.status,
-                message = status.message,
+                message = status.message.as_deref().unwrap_or(""),
             );
         }
     }
@@ -1116,6 +1136,64 @@ mod test {
     fn get_device_scenes() {
         let resp: GetDeviceScenesResponse = from_json(&SCENE_LIST).unwrap();
         k9::assert_matches_snapshot!(format!("{resp:#?}"));
+    }
+
+    #[test]
+    fn get_device_scenes_with_null_message_and_no_code() {
+        let response = json!({
+            "requestId": "scene-response",
+            "msg": null,
+            "payload": {
+                "sku": "GeneralGroup",
+                "device": "test-group",
+                "capabilities": [{
+                    "type": "devices.capabilities.dynamic_scene",
+                    "instance": "lightScene",
+                    "parameters": {
+                        "dataType": "ENUM",
+                        "options": [{"name": "Sunset", "value": {"id": 3, "paramId": 0}}]
+                    }
+                }]
+            }
+        });
+        let resp: GetDeviceScenesResponse = from_json(&response.to_string()).unwrap();
+        assert_eq!(resp.code, None);
+        assert_eq!(resp.message, None);
+        assert_eq!(resp.payload.sku, "GeneralGroup");
+        assert_eq!(resp.payload.capabilities.len(), 1);
+        assert_eq!(resp.payload.capabilities[0].instance, "lightScene");
+    }
+
+    #[test]
+    fn get_device_scenes_keeps_required_payload_and_valid_metadata_types() {
+        let mut response: JsonValue = serde_json::from_str(SCENE_LIST).unwrap();
+        response["msg"] = json!(17);
+        assert!(from_json::<GetDeviceScenesResponse, _>(&response.to_string()).is_err());
+        response["msg"] = json!("success");
+        response["code"] = json!("200");
+        assert!(from_json::<GetDeviceScenesResponse, _>(&response.to_string()).is_err());
+        response["code"] = json!(200);
+        response.as_object_mut().unwrap().remove("payload");
+        assert!(from_json::<GetDeviceScenesResponse, _>(&response.to_string()).is_err());
+    }
+
+    #[test]
+    fn embedded_errors_with_missing_or_null_messages_are_not_success() {
+        let url = reqwest::Url::parse("https://example.invalid/scenes").unwrap();
+        for data in [
+            br#"{"code":400,"msg":null}"#.as_slice(),
+            br#"{"code":401}"#.as_slice(),
+            br#"{"status":403,"message":null}"#.as_slice(),
+        ] {
+            let err = decode_json_body::<JsonValue>(&url, data).unwrap_err();
+            let failure = HttpRequestFailed::from_err(&err).unwrap();
+            assert!(failure.status.is_client_error());
+        }
+        let valid = json!({"code": 200, "msg": null, "payload": {"capabilities": []}});
+        assert_eq!(
+            decode_json_body::<JsonValue>(&url, valid.to_string().as_bytes()).unwrap(),
+            valid
+        );
     }
 
     const GET_DEVICE_STATE_EXAMPLE: &str = include_str!("../test-data/get_device_state.json");
