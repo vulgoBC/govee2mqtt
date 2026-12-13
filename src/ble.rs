@@ -382,7 +382,7 @@ impl SetSceneCode {
         let mut last_line_marker = 1;
 
         for b in bytes {
-            if data.len().is_multiple_of(19) {
+            if data.len() % 19 == 0 {
                 num_lines += 1;
 
                 data.push(0xa3);
