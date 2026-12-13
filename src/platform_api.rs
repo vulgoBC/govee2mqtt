@@ -151,7 +151,7 @@ impl GoveeApiClient {
         &self,
         device: &HttpDeviceInfo,
     ) -> anyhow::Result<Vec<DeviceCapability>> {
-        if !device.supports_dynamic_scenes() {
+        if !device.supports_diy_scenes() {
             return Ok(vec![]);
         }
 
@@ -716,6 +716,11 @@ impl HttpDeviceInfo {
             .any(|cap| cap.kind == DeviceCapabilityKind::DynamicScene)
     }
 
+    fn supports_diy_scenes(&self) -> bool {
+        // The DIY endpoint rejects virtual groups even when they advertise standard scenes.
+        self.sku != "GeneralGroup" && self.supports_dynamic_scenes()
+    }
+
     /// If supported, returns the number of segments
     pub fn supports_segmented_rgb(&self) -> Option<std::ops::Range<u32>> {
         let cap = self.capability_by_instance("segmentedColorRgb")?;
@@ -1162,6 +1167,26 @@ mod test {
         assert_eq!(resp.payload.sku, "GeneralGroup");
         assert_eq!(resp.payload.capabilities.len(), 1);
         assert_eq!(resp.payload.capabilities[0].instance, "lightScene");
+    }
+
+    #[test]
+    fn virtual_groups_keep_standard_scenes_without_device_diy_requests() {
+        let mut device: HttpDeviceInfo = serde_json::from_value(json!({
+            "sku": "GeneralGroup",
+            "device": "test-group",
+            "capabilities": [{
+                "type": "devices.capabilities.dynamic_scene",
+                "instance": "lightScene",
+                "parameters": {"dataType": "ENUM", "options": []}
+            }]
+        }))
+        .unwrap();
+        assert!(device.supports_dynamic_scenes());
+        assert!(!device.supports_diy_scenes());
+        device.sku = "H6008".to_string();
+        assert!(device.supports_diy_scenes());
+        device.capabilities.clear();
+        assert!(!device.supports_diy_scenes());
     }
 
     #[test]
